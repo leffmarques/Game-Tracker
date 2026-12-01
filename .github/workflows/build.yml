@@ -1,6 +1,7 @@
 name: Build GameTimeTracker
 
 on:
+  push:
   workflow_dispatch:
 
 jobs:
@@ -17,11 +18,11 @@ jobs:
       - name: Instalar dependencias
         run: |
           python -m pip install --upgrade pip
-          pip install psutil pystray pillow pyinstaller
+          pip install psutil pystray pillow howlongtobeatpy pyinstaller
 
       - name: Compilar para Winlator
         run: |
-          pyinstaller --noconsole --onedir --name "GameTimeTracker" game_tracker.py
+          pyinstaller --noconsole --onedir --collect-data fake_useragent --name "GameTimeTracker" game_tracker.py
 
       - name: Gerar ZIP para download
         uses: actions/upload-artifact@v4
