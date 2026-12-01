@@ -1,10 +1,15 @@
 import calendar
 import ctypes
+import io
 import json
 import math
 import os
 import sys
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 import winreg
 from datetime import date, datetime, timedelta
@@ -13,11 +18,17 @@ from tkinter import filedialog, messagebox, simpledialog
 
 import psutil
 import pystray
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps, ImageTk
+
+try:
+    from howlongtobeatpy import HowLongToBeat
+except Exception:
+    HowLongToBeat = None
 
 APP_NAME = "GameTimeTracker"
-APP_VERSION = "v2.0.0"
+APP_VERSION = "v2.1.0"
 DATA_DIR = os.path.join(os.getenv("APPDATA", os.path.expanduser("~")), APP_NAME)
+COVERS_DIR = os.path.join(DATA_DIR, "covers")
 DATA_FILE = os.path.join(DATA_DIR, "games.json")
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -152,6 +163,78 @@ def set_startup_enabled(enabled: bool):
                 pass
 
 
+# ---------------- SteamGridDB & HowLongToBeat ----------------
+def sgdb_request_json(url: str, api_key: str) -> dict | None:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {api_key.strip()}",
+            "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_steamgriddb_cover(game_name: str, api_key: str) -> tuple[int | None, bytes | None, str | None]:
+    """Busca o jogo no SteamGridDB e baixa a imagem da capa. Retorna (sgdb_id, img_bytes, erro)."""
+    if not api_key or not api_key.strip():
+        return None, None, "Sem API Key do SteamGridDB"
+
+    try:
+        q = urllib.parse.quote(game_name)
+        search_data = sgdb_request_json(f"https://www.steamgriddb.com/api/v2/search/autocomplete/{q}", api_key)
+        results = (search_data or {}).get("data") or []
+        if not results:
+            return None, None, "Jogo não encontrado no SteamGridDB"
+
+        sgdb_id = results[0]["id"]
+
+        # Prioriza capas quadradas (estilo Switch), com fallback para qualquer grid estático
+        grids = []
+        for dims in ("512x512,1024x1024", "600x900,460x690", ""):
+            dim_param = f"dimensions={dims}&" if dims else ""
+            grid_url = f"https://www.steamgriddb.com/api/v2/grids/game/{sgdb_id}?{dim_param}types=static&nsfw=false&humor=false"
+            grid_data = sgdb_request_json(grid_url, api_key)
+            grids = (grid_data or {}).get("data") or []
+            if grids:
+                break
+
+        if not grids:
+            return sgdb_id, None, "Nenhuma capa encontrada no SteamGridDB"
+
+        img_url = grids[0]["url"]
+        img_req = urllib.request.Request(img_url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+        with urllib.request.urlopen(img_req, timeout=15) as resp:
+            return sgdb_id, resp.read(), None
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            return None, None, "API Key do SteamGridDB inválida (401)"
+        return None, None, f"Erro HTTP SteamGridDB ({e.code})"
+    except Exception as e:
+        return None, None, f"Erro SteamGridDB: {e}"
+
+
+def fetch_hltb_info(game_name: str) -> tuple[dict | None, str | None]:
+    """Consulta tempos médios no HowLongToBeat via howlongtobeatpy."""
+    if HowLongToBeat is None:
+        return None, "Biblioteca howlongtobeatpy não instalada"
+    try:
+        results = HowLongToBeat().search(game_name)
+        if not results:
+            return None, "Não encontrado no HLTB"
+        best = max(results, key=lambda el: el.similarity)
+        info = {
+            "hltb_name": best.game_name,
+            "hltb_main": round(float(best.main_story), 1) if best.main_story and best.main_story > 0 else None,
+            "hltb_extra": round(float(best.main_extra), 1) if best.main_extra and best.main_extra > 0 else None,
+            "hltb_comp": round(float(best.completionist), 1) if best.completionist and best.completionist > 0 else None,
+        }
+        return info, None
+    except Exception as e:
+        return None, f"Erro HLTB: {e}"
+
+
 class ActivityBarChart(tk.Frame):
     """Gráfico de barras estilo NX Activity Log com alternância Semana / Mês / Ano."""
 
@@ -162,30 +245,22 @@ class ActivityBarChart(tk.Frame):
         self.ref_date = date.today()
         self._last_daily_map: dict[str, float] = {}
 
-        # Barra de controles do período
         ctrl = tk.Frame(self, bg=BG_MAIN)
         ctrl.pack(fill="x", pady=(0, 6))
 
-        # Botões Semana / Mês / Ano
         mode_frame = tk.Frame(ctrl, bg=BG_PANEL, highlightbackground=BORDER_COLOR, highlightthickness=1)
         mode_frame.pack(side="left")
 
         self.mode_buttons = {}
         for key, label in [("week", "Semana"), ("month", "Mês"), ("year", "Ano")]:
             btn = tk.Button(
-                mode_frame,
-                text=label,
-                bd=0,
-                padx=10,
-                pady=3,
-                font=("Segoe UI", 8, "bold"),
-                cursor="hand2",
+                mode_frame, text=label, bd=0, padx=10, pady=3,
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
                 command=lambda k=key: self.set_mode(k),
             )
             btn.pack(side="left")
             self.mode_buttons[key] = btn
 
-        # Navegação < Período >
         nav = tk.Frame(ctrl, bg=BG_MAIN)
         nav.pack(side="right")
 
@@ -204,10 +279,9 @@ class ActivityBarChart(tk.Frame):
             cursor="hand2", command=lambda: self.shift_period(1),
         ).pack(side="left", padx=4)
 
-        self.subtitle_label = tk.Label(self, text="Tempo de jogo (em horas)", fg=TEXT_MUTED, bg=BG_MAIN, font=("Segoe UI", 8))
-        self.subtitle_label.pack(anchor="e", pady=(0, 2))
+        tk.Label(self, text="Tempo de jogo (em horas)", fg=TEXT_MUTED, bg=BG_MAIN, font=("Segoe UI", 8)).pack(anchor="e", pady=(0, 2))
 
-        self.canvas = tk.Canvas(self, bg=BG_MAIN, highlightthickness=0, height=215)
+        self.canvas = tk.Canvas(self, bg=BG_MAIN, highlightthickness=0, height=205)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda e: self._redraw())
 
@@ -245,24 +319,22 @@ class ActivityBarChart(tk.Frame):
     def get_period_dates(self) -> tuple[date, date]:
         if self.mode == "week":
             start = self.ref_date - timedelta(days=self.ref_date.weekday())
-            end = start + timedelta(days=6)
-            return start, end
+            return start, start + timedelta(days=6)
         elif self.mode == "month":
             start = date(self.ref_date.year, self.ref_date.month, 1)
             days = calendar.monthrange(self.ref_date.year, self.ref_date.month)[1]
-            end = date(self.ref_date.year, self.ref_date.month, days)
-            return start, end
+            return start, date(self.ref_date.year, self.ref_date.month, days)
         else:
             return date(self.ref_date.year, 1, 1), date(self.ref_date.year, 12, 31)
 
     def update_data(self, daily_map: dict[str, float]):
-        self._last_daily_map = daily_map
+        self._last_daily_map = dict(daily_map)
         self._redraw()
 
     def _build_buckets(self) -> tuple[str, list[tuple[str, float, bool]]]:
         months_pt = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"]
         months_short = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"]
-        buckets: list[tuple[str, float, bool]] = []  # (label, seconds, show_tick_label)
+        buckets: list[tuple[str, float, bool]] = []
 
         if self.mode == "week":
             start, end = self.get_period_dates()
@@ -310,7 +382,6 @@ class ActivityBarChart(tk.Frame):
         hours_list = [b[1] / 3600.0 for b in buckets]
         max_h = max(hours_list) if hours_list else 0.0
 
-        # Escala limpa no eixo Y
         if max_h <= 1.0:
             y_max = 1.0
         elif max_h <= 2.0:
@@ -323,7 +394,6 @@ class ActivityBarChart(tk.Frame):
             step = 5.0 if max_h <= 25 else 10.0
             y_max = math.ceil(max_h / step) * step
 
-        # Linhas de grade horizontais (5 divisões)
         steps = 5
         for i in range(steps + 1):
             val = (y_max / steps) * i
@@ -333,7 +403,6 @@ class ActivityBarChart(tk.Frame):
             lbl = f"{val:.1f}" if y_max <= 2 else f"{int(val)}" if val.is_integer() else f"{val:.1f}"
             c.create_text(pad_left - 8, y, text=lbl, fill=TEXT_MUTED, anchor="e", font=("Segoe UI", 8))
 
-        # Eixo Y
         c.create_line(pad_left, pad_top, pad_left, pad_top + plot_h, fill="#4b5162", width=1)
 
         n = len(buckets)
@@ -353,7 +422,6 @@ class ActivityBarChart(tk.Frame):
                 y_top = y_base - bar_h
                 c.create_rectangle(cx - bar_w / 2, y_top, cx + bar_w / 2, y_base, fill=ACCENT_CYAN, outline="")
 
-                # Rótulo no topo da barra
                 if hrs >= 0.1:
                     val_txt = f"{hrs:.1f}"
                 elif secs >= 60:
@@ -361,7 +429,6 @@ class ActivityBarChart(tk.Frame):
                 else:
                     val_txt = f"{int(secs)}s"
 
-                # Em modo mês (31 barras), exibe texto apenas se couber ou para valores maiores
                 if n <= 14 or slot_w >= 18 or hrs >= 0.1:
                     c.create_text(cx, y_top - 8, text=val_txt, fill=ACCENT_CYAN, font=("Segoe UI", 7, "bold"))
 
@@ -373,14 +440,18 @@ class GameTimeTrackerApp:
     def __init__(self, start_minimized: bool = False):
         self.root = tk.Tk()
         self.root.title("Game Activity Log")
-        self.root.geometry("980x600")
-        self.root.minsize(820, 520)
+        self.root.geometry("980x610")
+        self.root.minsize(840, 540)
         self.root.configure(bg=BG_MAIN)
 
         self.games: dict[str, dict] = {}
-        self.settings = {"minimize_to_tray": True}
+        self.settings = {
+            "minimize_to_tray": True,
+            "steamgriddb_api_key": "",
+        }
+        self.cover_cache_48: dict[str, ImageTk.PhotoImage] = {}
+        self.cover_cache_64: dict[str, ImageTk.PhotoImage] = {}
 
-        # Controle de sessão em andamento por jogo (evita contar Alt+Tab como nova sessão)
         self.game_active_pids: dict[str, int] = {}
         self.active_game_id: str | None = None
         self.last_tick = time.monotonic()
@@ -388,9 +459,14 @@ class GameTimeTrackerApp:
         self.ticks_since_ui_refresh = 0
         self.tray_icon: pystray.Icon | None = None
 
-        self.current_view = "recent"  # "recent", "all", "detail", "settings"
+        self.current_view = "recent"
         self.selected_game_id: str | None = None
         self.sort_mode = "most_played"
+
+        # Referências para atualização em tempo real sem piscar a tela
+        self.detail_stat_labels: dict[str, tk.Label] = {}
+        self.detail_fetch_status_lbl: tk.Label | None = None
+        self.recent_row_cyan_labels: dict[str, tk.Label] = {}
 
         self._load_data()
         self._build_layout()
@@ -405,9 +481,10 @@ class GameTimeTrackerApp:
 
         self.root.after(1000, self._tick)
 
-    # ---------------- Persistência e Migração ----------------
+    # ---------------- Persistência e Capas ----------------
     def _load_data(self):
         os.makedirs(DATA_DIR, exist_ok=True)
+        os.makedirs(COVERS_DIR, exist_ok=True)
         if not os.path.exists(DATA_FILE):
             return
         try:
@@ -422,9 +499,14 @@ class GameTimeTrackerApp:
                 g.setdefault("daily_seconds", {})
                 g.setdefault("sessions", [])
                 g.setdefault("first_played", "---")
-                g.setdefault("metadata", {"cover_path": None, "hltb_main_hours": None, "tgdb_id": None})
+                meta = g.setdefault("metadata", {})
+                meta.setdefault("cover_path", None)
+                meta.setdefault("sgdb_id", None)
+                meta.setdefault("hltb_name", None)
+                meta.setdefault("hltb_main", None)
+                meta.setdefault("hltb_extra", None)
+                meta.setdefault("hltb_comp", None)
 
-                # Migra dados antigos da v1.0 se existiam sem histórico diário/sessões
                 if g["total_seconds"] > 0 and not g["sessions"] and g["last_played"] != "---":
                     day_iso = g["last_played"][:10]
                     g["first_played"] = day_iso
@@ -437,23 +519,119 @@ class GameTimeTrackerApp:
 
     def _save_data(self):
         os.makedirs(DATA_DIR, exist_ok=True)
-        payload = {"version": 2, "settings": self.settings, "games": list(self.games.values())}
+        payload = {"version": 3, "settings": self.settings, "games": list(self.games.values())}
         tmp_file = DATA_FILE + ".tmp"
         with open(tmp_file, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, ensure_ascii=False)
         os.replace(tmp_file, DATA_FILE)
 
+    def _save_cover_image(self, gid: str, pil_img: Image.Image) -> str:
+        os.makedirs(COVERS_DIR, exist_ok=True)
+        out_path = os.path.join(COVERS_DIR, f"{gid}.png")
+        fitted = ImageOps.fit(pil_img.convert("RGBA"), (128, 128), Image.Resampling.LANCZOS)
+        fitted.save(out_path, format="PNG")
+        self.cover_cache_48.pop(gid, None)
+        self.cover_cache_64.pop(gid, None)
+        return out_path
+
+    def _get_cover_photo(self, gid: str, size: int = 48) -> ImageTk.PhotoImage | None:
+        cache = self.cover_cache_48 if size == 48 else self.cover_cache_64
+        if gid in cache:
+            return cache[gid]
+        g = self.games.get(gid)
+        if not g:
+            return None
+        path = g.get("metadata", {}).get("cover_path")
+        if not path or not os.path.exists(path):
+            return None
+        try:
+            img = Image.open(path).resize((size, size), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(img)
+            cache[gid] = photo
+            return photo
+        except Exception:
+            return None
+
+    # ---------------- Busca Automática (SteamGridDB + HLTB) ----------------
+    def fetch_metadata_async(self, gid: str, fetch_cover: bool = True, fetch_hltb: bool = True):
+        if gid not in self.games:
+            return
+        game_name = self.games[gid]["name"]
+        api_key = self.settings.get("steamgriddb_api_key", "").strip()
+
+        if self.current_view == "detail" and self.selected_game_id == gid and self.detail_fetch_status_lbl:
+            self.detail_fetch_status_lbl.config(text="Buscando capa e HLTB...", fg=TEXT_MUTED)
+
+        def worker():
+            sgdb_id, img_bytes, cover_err = (None, None, None)
+            if fetch_cover:
+                sgdb_id, img_bytes, cover_err = fetch_steamgriddb_cover(game_name, api_key)
+
+            hltb_info, hltb_err = (None, None)
+            if fetch_hltb:
+                hltb_info, hltb_err = fetch_hltb_info(game_name)
+
+            self.root.after(0, lambda: self._apply_metadata_result(gid, sgdb_id, img_bytes, cover_err, hltb_info, hltb_err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_metadata_result(self, gid: str, sgdb_id, img_bytes, cover_err, hltb_info, hltb_err):
+        if gid not in self.games:
+            return
+        g = self.games[gid]
+        meta = g.setdefault("metadata", {})
+        msgs = []
+
+        if img_bytes:
+            try:
+                pil_img = Image.open(io.BytesIO(img_bytes))
+                meta["cover_path"] = self._save_cover_image(gid, pil_img)
+                if sgdb_id:
+                    meta["sgdb_id"] = sgdb_id
+                msgs.append("Capa salva")
+            except Exception as e:
+                msgs.append(f"Erro imagem: {e}")
+        elif cover_err:
+            msgs.append(cover_err)
+
+        if hltb_info:
+            meta.update(hltb_info)
+            msgs.append("HLTB atualizado")
+        elif hltb_err:
+            msgs.append(hltb_err)
+
+        self._save_data()
+
+        if self.current_view == "detail" and self.selected_game_id == gid:
+            self.show_view("detail", gid)
+            if self.detail_fetch_status_lbl:
+                self.detail_fetch_status_lbl.config(text=" • ".join(msgs), fg=ACCENT_CYAN if (img_bytes or hltb_info) else COLOR_WARN)
+        elif self.current_view in ("all", "recent"):
+            self.show_view(self.current_view)
+
+    def set_manual_cover(self, gid: str):
+        filepath = filedialog.askopenfilename(
+            title="Selecione uma imagem para capa",
+            filetypes=[("Imagens", "*.png *.jpg *.jpeg *.webp *.bmp"), ("Todos os arquivos", "*.*")],
+        )
+        if not filepath or gid not in self.games:
+            return
+        try:
+            pil_img = Image.open(filepath)
+            path = self._save_cover_image(gid, pil_img)
+            self.games[gid]["metadata"]["cover_path"] = path
+            self._save_data()
+            self.show_view("detail", gid)
+        except Exception as e:
+            messagebox.showerror("Erro", f"Não foi possível carregar a imagem:\n{e}")
+
     # ---------------- Layout Principal ----------------
     def _build_layout(self):
-        # Header superior (igual NX Activity Log)
         header = tk.Frame(self.root, bg=BG_MAIN, height=58)
         header.pack(fill="x", padx=22, pady=(12, 4))
         header.pack_propagate(False)
 
-        # Ícone estilizado + Título
-        badge = tk.Label(header, text="NX", bg=ACCENT_CYAN, fg="#0b1412", font=("Segoe UI", 10, "bold"), width=3, pady=3)
-        badge.pack(side="left", padx=(0, 12))
-
+        tk.Label(header, text="NX", bg=ACCENT_CYAN, fg="#0b1412", font=("Segoe UI", 10, "bold"), width=3, pady=3).pack(side="left", padx=(0, 12))
         tk.Label(header, text="Atividade de Jogos", fg=TEXT_PRIMARY, bg=BG_MAIN, font=("Segoe UI", 15, "bold")).pack(side="left")
 
         self.live_badge = tk.Label(header, text="● IDLE", fg=TEXT_MUTED, bg=BG_PANEL, padx=10, pady=3, font=("Consolas", 9, "bold"))
@@ -468,14 +646,11 @@ class GameTimeTrackerApp:
         self.header_total_label = tk.Label(header, text="Tempo Total: 0 minutos", fg=TEXT_MUTED, bg=BG_MAIN, font=("Segoe UI", 10))
         self.header_total_label.pack(side="right")
 
-        # Linha divisória horizontal
         tk.Frame(self.root, bg=BORDER_COLOR, height=1).pack(fill="x", padx=22, pady=(0, 8))
 
-        # Corpo: Sidebar esquerda + Área de conteúdo
         body = tk.Frame(self.root, bg=BG_MAIN)
         body.pack(fill="both", expand=True, padx=22, pady=(4, 14))
 
-        # Sidebar
         self.sidebar = tk.Frame(body, bg=BG_MAIN, width=200)
         self.sidebar.pack(side="left", fill="y", padx=(0, 18))
         self.sidebar.pack_propagate(False)
@@ -486,7 +661,6 @@ class GameTimeTrackerApp:
         tk.Frame(self.sidebar, bg=BORDER_COLOR, height=1).pack(fill="x", pady=12, padx=6)
         self._create_nav_item("settings", "Configurações")
 
-        # Container dinâmico à direita
         self.content = tk.Frame(body, bg=BG_MAIN)
         self.content.pack(side="left", fill="both", expand=True)
 
@@ -515,6 +689,9 @@ class GameTimeTrackerApp:
                 lbl.config(fg=TEXT_MUTED, font=("Segoe UI", 11))
 
     def _clear_content(self):
+        self.detail_stat_labels.clear()
+        self.detail_fetch_status_lbl = None
+        self.recent_row_cyan_labels.clear()
         for child in self.content.winfo_children():
             child.destroy()
 
@@ -541,6 +718,13 @@ class GameTimeTrackerApp:
         total = sum(g["total_seconds"] for g in self.games.values())
         self.header_total_label.config(text=f"Tempo Total: {format_long_duration(total)}")
 
+    def _get_global_daily(self) -> dict[str, float]:
+        global_daily: dict[str, float] = {}
+        for g in self.games.values():
+            for d_str, secs in g.get("daily_seconds", {}).items():
+                global_daily[d_str] = global_daily.get(d_str, 0.0) + secs
+        return global_daily
+
     # ---------------- Views ----------------
     def show_view(self, view_name: str, game_id: str | None = None):
         self.current_view = view_name
@@ -562,15 +746,8 @@ class GameTimeTrackerApp:
     def _render_recent_view(self):
         self.recent_chart = ActivityBarChart(self.content, on_period_change=self._refresh_recent_titles)
         self.recent_chart.pack(fill="x", pady=(0, 10))
+        self.recent_chart.update_data(self._get_global_daily())
 
-        # Soma diária global de todos os jogos
-        global_daily: dict[str, float] = {}
-        for g in self.games.values():
-            for d_str, secs in g.get("daily_seconds", {}).items():
-                global_daily[d_str] = global_daily.get(d_str, 0.0) + secs
-        self.recent_chart.update_data(global_daily)
-
-        # Cabeçalho "Títulos Jogados"
         sec_hdr = tk.Frame(self.content, bg=BG_MAIN)
         sec_hdr.pack(fill="x", pady=(4, 6))
         tk.Frame(sec_hdr, bg=TEXT_MUTED, width=3, height=16).pack(side="left", padx=(0, 8))
@@ -584,6 +761,7 @@ class GameTimeTrackerApp:
     def _refresh_recent_titles(self):
         if self.current_view != "recent":
             return
+        self.recent_row_cyan_labels.clear()
         for c in self.recent_titles_frame.winfo_children():
             c.destroy()
 
@@ -609,7 +787,7 @@ class GameTimeTrackerApp:
             return
 
         for g, secs in items:
-            self._create_game_row(
+            lbl_cyan = self._create_game_row(
                 self.recent_titles_frame,
                 g,
                 subtitle_cyan=f"Jogado por {format_long_duration(secs)}",
@@ -617,6 +795,7 @@ class GameTimeTrackerApp:
                 right_top="",
                 right_bottom=f"{len(g['sessions'])} sessões",
             )
+            self.recent_row_cyan_labels[g["id"]] = lbl_cyan
 
     # 2) TODAS AS ATIVIDADES
     def _render_all_activity_view(self):
@@ -660,11 +839,13 @@ class GameTimeTrackerApp:
             n_sess = len(g["sessions"])
             sess_txt = "1 sessão" if n_sess == 1 else f"{n_sess} sessões"
             status_tag = " [PAUSADO]" if g["paused"] else (" [JOGANDO]" if self.active_game_id == g["id"] else "")
+            hltb_main = g.get("metadata", {}).get("hltb_main")
+            hltb_txt = f" • HLTB: {hltb_main}h" if hltb_main else ""
             self._create_game_row(
                 inner,
                 g,
                 subtitle_cyan=f"Jogado por {format_long_duration(g['total_seconds'])}",
-                subtitle_muted=f"Última jogada: {format_date_br(g['last_played'])}{status_tag}",
+                subtitle_muted=f"Última jogada: {format_date_br(g['last_played'])}{hltb_txt}{status_tag}",
                 right_top=f"#{idx}",
                 right_bottom=sess_txt,
             )
@@ -673,17 +854,23 @@ class GameTimeTrackerApp:
         self.sort_mode = mode
         self.show_view("all")
 
-    def _create_game_row(self, parent, g: dict, subtitle_cyan: str, subtitle_muted: str, right_top: str, right_bottom: str):
+    def _create_game_row(self, parent, g: dict, subtitle_cyan: str, subtitle_muted: str, right_top: str, right_bottom: str) -> tk.Label:
         card = tk.Frame(parent, bg=BG_CARD, highlightbackground=BORDER_COLOR, highlightthickness=1, cursor="hand2")
         card.pack(fill="x", pady=4)
 
-        # Mini ícone quadrado estilo Switch (pronto para receber capa na v2)
-        initials = "".join(w[0].upper() for w in g["name"].split()[:2]) or g["name"][:2].upper()
-        icon_lbl = tk.Label(
-            card, text=initials, bg=badge_color_for_name(g["name"]), fg="#ffffff",
-            font=("Segoe UI", 12, "bold"), width=4, height=2,
-        )
-        icon_lbl.pack(side="left", padx=10, pady=8)
+        gid = g["id"]
+        photo = self._get_cover_photo(gid, size=48)
+        if photo:
+            icon_lbl = tk.Label(card, image=photo, bg=BG_CARD, bd=0)
+            icon_lbl.image = photo
+            icon_lbl.pack(side="left", padx=10, pady=8)
+        else:
+            initials = "".join(w[0].upper() for w in g["name"].split()[:2]) or g["name"][:2].upper()
+            icon_lbl = tk.Label(
+                card, text=initials, bg=badge_color_for_name(g["name"]), fg="#ffffff",
+                font=("Segoe UI", 12, "bold"), width=4, height=2,
+            )
+            icon_lbl.pack(side="left", padx=10, pady=8)
 
         mid = tk.Frame(card, bg=BG_CARD)
         mid.pack(side="left", fill="both", expand=True, pady=6)
@@ -702,17 +889,19 @@ class GameTimeTrackerApp:
         lbl_rb = tk.Label(right, text=right_bottom, fg=TEXT_MUTED, bg=BG_CARD, font=("Segoe UI", 9), anchor="e")
         lbl_rb.pack(anchor="e", pady=(8, 0))
 
-        widgets = [card, icon_lbl, mid, lbl_name, lbl_cyan, lbl_muted, right, lbl_rt, lbl_rb]
-        gid = g["id"]
+        hover_bg_targets = [mid, lbl_name, lbl_cyan, lbl_muted, right, lbl_rt, lbl_rb]
+        if photo:
+            hover_bg_targets.append(icon_lbl)
+        widgets = [card, icon_lbl] + hover_bg_targets
 
         def on_enter(_):
             card.config(highlightbackground=ACCENT_CYAN, bg=BG_CARD_HOVER)
-            for w in (mid, lbl_name, lbl_cyan, lbl_muted, right, lbl_rt, lbl_rb):
+            for w in hover_bg_targets:
                 w.config(bg=BG_CARD_HOVER)
 
         def on_leave(_):
             card.config(highlightbackground=BORDER_COLOR, bg=BG_CARD)
-            for w in (mid, lbl_name, lbl_cyan, lbl_muted, right, lbl_rt, lbl_rb):
+            for w in hover_bg_targets:
                 w.config(bg=BG_CARD)
 
         for w in widgets:
@@ -720,7 +909,9 @@ class GameTimeTrackerApp:
             w.bind("<Leave>", on_leave)
             w.bind("<Button-1>", lambda e, game_id=gid: self.show_view("detail", game_id))
 
-    # 3) DETALHES DO JOGO (igual Imagem 3 do NX Activity Log)
+        return lbl_cyan
+
+    # 3) DETALHES DO JOGO
     def _render_detail_view(self):
         gid = self.selected_game_id
         if not gid or gid not in self.games:
@@ -728,7 +919,6 @@ class GameTimeTrackerApp:
             return
         g = self.games[gid]
 
-        # Topo: Botão Voltar + Nome do jogo + Ações
         top = tk.Frame(self.content, bg=BG_MAIN)
         top.pack(fill="x", pady=(0, 10))
 
@@ -737,9 +927,14 @@ class GameTimeTrackerApp:
             font=("Segoe UI", 9, "bold"), cursor="hand2", command=lambda: self.show_view("all"),
         ).pack(side="left", padx=(0, 12))
 
+        photo = self._get_cover_photo(gid, size=36)
+        if photo:
+            p_lbl = tk.Label(top, image=photo, bg=BG_MAIN, bd=0)
+            p_lbl.image = photo
+            p_lbl.pack(side="left", padx=(0, 10))
+
         tk.Label(top, text=g["name"], fg=TEXT_PRIMARY, bg=BG_MAIN, font=("Segoe UI", 13, "bold")).pack(side="left")
 
-        # Botões de gerenciamento do jogo
         actions = tk.Frame(top, bg=BG_MAIN)
         actions.pack(side="right")
 
@@ -747,12 +942,13 @@ class GameTimeTrackerApp:
         pause_bg = ACCENT_DIM if g["paused"] else COLOR_WARN
         btn_style = {"bd": 0, "padx": 8, "pady": 4, "font": ("Segoe UI", 8, "bold"), "cursor": "hand2", "fg": "#ffffff"}
 
-        tk.Button(actions, text=pause_txt, bg=pause_bg, command=lambda: self.toggle_pause(gid), **btn_style).pack(side="left", padx=3)
-        tk.Button(actions, text="Renomear", bg="#6366f1", command=lambda: self.rename_game(gid), **btn_style).pack(side="left", padx=3)
-        tk.Button(actions, text="Resetar", bg="#3b82f6", command=lambda: self.reset_time(gid), **btn_style).pack(side="left", padx=3)
-        tk.Button(actions, text="Remover", bg=COLOR_DANGER, command=lambda: self.remove_game(gid), **btn_style).pack(side="left", padx=3)
+        tk.Button(actions, text="Capa Manual", bg="#0284c7", command=lambda: self.set_manual_cover(gid), **btn_style).pack(side="left", padx=2)
+        tk.Button(actions, text="Buscar Capa/HLTB", bg="#0d9488", command=lambda: self.fetch_metadata_async(gid), **btn_style).pack(side="left", padx=2)
+        tk.Button(actions, text=pause_txt, bg=pause_bg, command=lambda: self.toggle_pause(gid), **btn_style).pack(side="left", padx=2)
+        tk.Button(actions, text="Renomear", bg="#6366f1", command=lambda: self.rename_game(gid), **btn_style).pack(side="left", padx=2)
+        tk.Button(actions, text="Resetar", bg="#3b82f6", command=lambda: self.reset_time(gid), **btn_style).pack(side="left", padx=2)
+        tk.Button(actions, text="Remover", bg=COLOR_DANGER, command=lambda: self.remove_game(gid), **btn_style).pack(side="left", padx=2)
 
-        # Conteúdo dividido: Esquerda (Gráfico + Sessões) | Direita (Atividade Total)
         split = tk.Frame(self.content, bg=BG_MAIN)
         split.pack(fill="both", expand=True)
 
@@ -761,20 +957,22 @@ class GameTimeTrackerApp:
 
         tk.Frame(split, bg=BORDER_COLOR, width=1).pack(side="left", fill="y", pady=6)
 
-        right = tk.Frame(split, bg=BG_MAIN, width=230)
+        right = tk.Frame(split, bg=BG_MAIN, width=235)
         right.pack(side="left", fill="y", padx=(16, 0))
         right.pack_propagate(False)
 
-        # Gráfico do jogo
         self.detail_chart = ActivityBarChart(left, on_period_change=lambda: self._update_detail_period_total(gid))
         self.detail_chart.pack(fill="x")
         self.detail_chart.update_data(g.get("daily_seconds", {}))
 
-        self.detail_period_total_lbl = tk.Label(left, text="", fg=ACCENT_CYAN, bg=BG_MAIN, font=("Segoe UI", 10, "bold"))
-        self.detail_period_total_lbl.pack(anchor="w", pady=(6, 10))
+        info_line = tk.Frame(left, bg=BG_MAIN)
+        info_line.pack(fill="x", pady=(6, 8))
+        self.detail_period_total_lbl = tk.Label(info_line, text="", fg=ACCENT_CYAN, bg=BG_MAIN, font=("Segoe UI", 10, "bold"))
+        self.detail_period_total_lbl.pack(side="left")
+        self.detail_fetch_status_lbl = tk.Label(info_line, text="", fg=TEXT_MUTED, bg=BG_MAIN, font=("Segoe UI", 8))
+        self.detail_fetch_status_lbl.pack(side="right")
         self._update_detail_period_total(gid)
 
-        # Sessões Recentes do jogo
         sess_hdr = tk.Frame(left, bg=BG_MAIN)
         sess_hdr.pack(fill="x", pady=(2, 4))
         tk.Frame(sess_hdr, bg=TEXT_MUTED, width=3, height=14).pack(side="left", padx=(0, 8))
@@ -798,25 +996,61 @@ class GameTimeTrackerApp:
                 tk.Label(row, text=f"{day_fmt} às {hhmm}", fg=TEXT_PRIMARY, bg=BG_PANEL, font=("Segoe UI", 9)).pack(side="left")
                 tk.Label(row, text=dur_str, fg=ACCENT_CYAN, bg=BG_PANEL, font=("Segoe UI", 9, "bold")).pack(side="right")
 
-        # Painel Direito: Atividade Total (All Time Activity)
-        tk.Label(right, text="Atividade Total", fg=TEXT_PRIMARY, bg=BG_MAIN, font=("Segoe UI", 12, "bold")).pack(pady=(6, 16))
+        # Painel Direito: Atividade Total + HowLongToBeat
+        tk.Label(right, text="Atividade Total", fg=TEXT_PRIMARY, bg=BG_MAIN, font=("Segoe UI", 12, "bold")).pack(pady=(2, 10))
 
+        self.detail_stat_labels.clear()
+        stat_defs = [
+            ("total", "Tempo Total"),
+            ("avg", "Média por Sessão"),
+            ("sessions", "Quantidade de Sessões"),
+            ("first", "Primeira Jogada"),
+            ("last", "Última Jogada"),
+            ("status", "Status"),
+        ]
+        for key, title_s in stat_defs:
+            tk.Label(right, text=title_s, fg=TEXT_PRIMARY, bg=BG_MAIN, font=("Segoe UI", 9)).pack()
+            val_lbl = tk.Label(right, text="---", fg=ACCENT_CYAN, bg=BG_MAIN, font=("Segoe UI", 9, "bold"), wraplength=220)
+            val_lbl.pack(pady=(1, 7))
+            self.detail_stat_labels[key] = val_lbl
+
+        self._update_detail_right_stats(gid)
+
+        # Seção HowLongToBeat
+        tk.Frame(right, bg=BORDER_COLOR, height=1).pack(fill="x", pady=6)
+        tk.Label(right, text="HowLongToBeat", fg=TEXT_PRIMARY, bg=BG_MAIN, font=("Segoe UI", 10, "bold")).pack(pady=(2, 6))
+
+        meta = g.get("metadata", {})
+        h_main = meta.get("hltb_main")
+        h_extra = meta.get("hltb_extra")
+        h_comp = meta.get("hltb_comp")
+
+        if h_main or h_extra or h_comp:
+            played_h = g["total_seconds"] / 3600.0
+            if h_main:
+                pct = min(100, int((played_h / h_main) * 100))
+                tk.Label(right, text=f"História Principal: {h_main}h ({pct}%)", fg=ACCENT_CYAN, bg=BG_MAIN, font=("Segoe UI", 9, "bold")).pack()
+            if h_extra:
+                tk.Label(right, text=f"Principal + Extras: {h_extra}h", fg=TEXT_MUTED, bg=BG_MAIN, font=("Segoe UI", 8)).pack()
+            if h_comp:
+                tk.Label(right, text=f"100% Completo: {h_comp}h", fg=TEXT_MUTED, bg=BG_MAIN, font=("Segoe UI", 8)).pack()
+        else:
+            tk.Label(right, text="Sem dados HLTB.\nClique em 'Buscar Capa/HLTB'.", fg=TEXT_MUTED, bg=BG_MAIN, font=("Segoe UI", 8), justify="center").pack()
+
+    def _update_detail_right_stats(self, gid: str):
+        if self.current_view != "detail" or gid not in self.games or not self.detail_stat_labels:
+            return
+        g = self.games[gid]
         n_sess = len(g.get("sessions", []))
         avg_secs = (g["total_seconds"] / n_sess) if n_sess > 0 else 0.0
         status_str = "PAUSADO" if g["paused"] else ("JOGANDO AGORA" if self.active_game_id == gid else "RASTREANDO")
 
-        stats = [
-            ("Tempo Total", format_long_duration(g["total_seconds"])),
-            ("Média por Sessão", format_long_duration(avg_secs) if n_sess > 0 else "---"),
-            ("Quantidade de Sessões", f"{n_sess} {'vez' if n_sess == 1 else 'vezes'}"),
-            ("Primeira Jogada", format_date_br(g.get("first_played", "---"))),
-            ("Última Jogada", format_date_br(g.get("last_played", "---"))),
-            ("Status", status_str),
-        ]
-
-        for title_s, val_s in stats:
-            tk.Label(right, text=title_s, fg=TEXT_PRIMARY, bg=BG_MAIN, font=("Segoe UI", 10)).pack()
-            tk.Label(right, text=val_s, fg=ACCENT_CYAN, bg=BG_MAIN, font=("Segoe UI", 10, "bold"), wraplength=210).pack(pady=(1, 12))
+        self.detail_stat_labels["total"].config(text=format_long_duration(g["total_seconds"]))
+        self.detail_stat_labels["avg"].config(text=format_long_duration(avg_secs) if n_sess > 0 else "---")
+        self.detail_stat_labels["sessions"].config(text=f"{n_sess} {'vez' if n_sess == 1 else 'vezes'}")
+        self.detail_stat_labels["first"].config(text=format_date_br(g.get("first_played", "---")))
+        self.detail_stat_labels["last"].config(text=format_date_br(g.get("last_played", "---")))
+        self.detail_stat_labels["status"].config(text=status_str)
 
     def _update_detail_period_total(self, gid: str):
         if self.current_view != "detail" or gid not in self.games:
@@ -835,7 +1069,7 @@ class GameTimeTrackerApp:
 
     # 4) CONFIGURAÇÕES
     def _render_settings_view(self):
-        tk.Label(self.content, text="Configurações", fg=TEXT_PRIMARY, bg=BG_MAIN, font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(0, 14))
+        tk.Label(self.content, text="Configurações", fg=TEXT_PRIMARY, bg=BG_MAIN, font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(0, 12))
 
         card = tk.Frame(self.content, bg=BG_PANEL, highlightbackground=BORDER_COLOR, highlightthickness=1)
         card.pack(fill="x", pady=4)
@@ -846,7 +1080,7 @@ class GameTimeTrackerApp:
             variable=self.startup_var, command=self._on_toggle_startup,
             bg=BG_PANEL, fg=TEXT_PRIMARY, selectcolor=BG_MAIN,
             activebackground=BG_PANEL, activeforeground=ACCENT_CYAN, font=("Segoe UI", 10),
-        ).pack(anchor="w", padx=16, pady=(14, 8))
+        ).pack(anchor="w", padx=16, pady=(12, 6))
 
         self.tray_var = tk.BooleanVar(value=self.settings.get("minimize_to_tray", True))
         tk.Checkbutton(
@@ -854,13 +1088,71 @@ class GameTimeTrackerApp:
             variable=self.tray_var, command=self._on_toggle_tray_setting,
             bg=BG_PANEL, fg=TEXT_PRIMARY, selectcolor=BG_MAIN,
             activebackground=BG_PANEL, activeforeground=ACCENT_CYAN, font=("Segoe UI", 10),
-        ).pack(anchor="w", padx=16, pady=(4, 14))
+        ).pack(anchor="w", padx=16, pady=(4, 12))
+
+        # Card SteamGridDB API Key
+        sgdb_card = tk.Frame(self.content, bg=BG_PANEL, highlightbackground=BORDER_COLOR, highlightthickness=1)
+        sgdb_card.pack(fill="x", pady=10)
+
+        tk.Label(sgdb_card, text="SteamGridDB API Key (para busca automática de capas)", fg=TEXT_PRIMARY, bg=BG_PANEL, font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=16, pady=(12, 4))
+        tk.Label(sgdb_card, text="Gere sua chave gratuita em: steamgriddb.com/profile/preferences/api", fg=TEXT_MUTED, bg=BG_PANEL, font=("Segoe UI", 8)).pack(anchor="w", padx=16, pady=(0, 8))
+
+        key_row = tk.Frame(sgdb_card, bg=BG_PANEL)
+        key_row.pack(fill="x", padx=16, pady=(0, 10))
+
+        self.sgdb_key_var = tk.StringVar(value=self.settings.get("steamgriddb_api_key", ""))
+        self.sgdb_entry = tk.Entry(
+            key_row, textvariable=self.sgdb_key_var, show="*",
+            bg=BG_MAIN, fg=TEXT_PRIMARY, insertbackground=ACCENT_CYAN,
+            relief="flat", font=("Consolas", 10),
+        )
+        self.sgdb_entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
+
+        self._show_key = False
+        self.toggle_key_btn = tk.Button(
+            key_row, text="Mostrar", bg=BG_CARD, fg=TEXT_PRIMARY, bd=0, padx=10, pady=5,
+            font=("Segoe UI", 8, "bold"), cursor="hand2", command=self._toggle_show_key,
+        )
+        self.toggle_key_btn.pack(side="left", padx=(0, 6))
+
+        tk.Button(
+            key_row, text="Salvar Chave", bg=ACCENT_CYAN, fg="#0b1412", bd=0, padx=12, pady=5,
+            font=("Segoe UI", 8, "bold"), cursor="hand2", command=self._save_sgdb_key,
+        ).pack(side="left")
+
+        tk.Button(
+            sgdb_card, text="Buscar Capas e HLTB para todos os jogos sem dados",
+            bg="#0d9488", fg="#ffffff", bd=0, padx=12, pady=6,
+            font=("Segoe UI", 9, "bold"), cursor="hand2", command=self._fetch_all_missing_metadata,
+        ).pack(anchor="w", padx=16, pady=(0, 14))
 
         info = tk.Frame(self.content, bg=BG_PANEL, highlightbackground=BORDER_COLOR, highlightthickness=1)
-        info.pack(fill="x", pady=12)
-        tk.Label(info, text="Arquivo de dados salvo em:", fg=TEXT_MUTED, bg=BG_PANEL, font=("Segoe UI", 9)).pack(anchor="w", padx=16, pady=(10, 2))
-        tk.Label(info, text=DATA_FILE, fg=ACCENT_CYAN, bg=BG_PANEL, font=("Consolas", 9)).pack(anchor="w", padx=16, pady=(0, 10))
-        tk.Label(info, text=f"Versão {APP_VERSION} • Próxima etapa: Capas (TheGamesDB/ScreenScraper) & HowLongToBeat", fg=TEXT_MUTED, bg=BG_PANEL, font=("Segoe UI", 8)).pack(anchor="w", padx=16, pady=(0, 10))
+        info.pack(fill="x", pady=4)
+        tk.Label(info, text=f"Dados salvos em: {DATA_FILE}", fg=TEXT_MUTED, bg=BG_PANEL, font=("Consolas", 8)).pack(anchor="w", padx=16, pady=(10, 4))
+        tk.Label(info, text=f"Versão {APP_VERSION}", fg=TEXT_MUTED, bg=BG_PANEL, font=("Segoe UI", 8)).pack(anchor="w", padx=16, pady=(0, 10))
+
+    def _toggle_show_key(self):
+        self._show_key = not self._show_key
+        self.sgdb_entry.config(show="" if self._show_key else "*")
+        self.toggle_key_btn.config(text="Ocultar" if self._show_key else "Mostrar")
+
+    def _save_sgdb_key(self):
+        self.settings["steamgriddb_api_key"] = self.sgdb_key_var.get().strip()
+        self._save_data()
+        messagebox.showinfo("Salvo", "Chave da API do SteamGridDB salva com sucesso!")
+
+    def _fetch_all_missing_metadata(self):
+        self.settings["steamgriddb_api_key"] = self.sgdb_key_var.get().strip()
+        self._save_data()
+        count = 0
+        for gid, g in self.games.items():
+            meta = g.get("metadata", {})
+            need_cover = not meta.get("cover_path") or not os.path.exists(meta.get("cover_path") or "")
+            need_hltb = not meta.get("hltb_main")
+            if need_cover or need_hltb:
+                self.fetch_metadata_async(gid, fetch_cover=need_cover, fetch_hltb=need_hltb)
+                count += 1
+        messagebox.showinfo("Busca iniciada", f"Buscando informações em segundo plano para {count} jogo(s).")
 
     # ---------------- Ações CRUD ----------------
     def add_game(self):
@@ -896,10 +1188,18 @@ class GameTimeTrackerApp:
             "paused": False,
             "daily_seconds": {},
             "sessions": [],
-            "metadata": {"cover_path": None, "hltb_main_hours": None, "tgdb_id": None},
+            "metadata": {
+                "cover_path": None,
+                "sgdb_id": None,
+                "hltb_name": None,
+                "hltb_main": None,
+                "hltb_extra": None,
+                "hltb_comp": None,
+            },
         }
         self._save_data()
-        self.show_view("all")
+        self.show_view("detail", game_id)
+        self.fetch_metadata_async(game_id)
 
     def toggle_pause(self, gid: str):
         self.games[gid]["paused"] = not self.games[gid]["paused"]
@@ -949,7 +1249,7 @@ class GameTimeTrackerApp:
         self.settings["minimize_to_tray"] = self.tray_var.get()
         self._save_data()
 
-    # ---------------- Loop de Rastreamento ----------------
+    # ---------------- Loop de Rastreamento (SEM piscar a tela) ----------------
     def _find_matching_game(self, exe_path: str | None, exe_name: str | None) -> str | None:
         if not exe_name:
             return None
@@ -979,8 +1279,6 @@ class GameTimeTrackerApp:
             today_iso = date.today().isoformat()
             now_iso = datetime.now().isoformat(timespec="seconds")
 
-            # Se o PID mudou (ou é a primeira vez), inicia uma nova sessão!
-            # Se for o mesmo PID (ex: voltou de um Alt+Tab), soma na sessão atual.
             if self.game_active_pids.get(matched_id) != pid or not g["sessions"]:
                 self.game_active_pids[matched_id] = pid
                 g["sessions"].append({"start": now_iso, "duration": 0.0})
@@ -1002,11 +1300,23 @@ class GameTimeTrackerApp:
                 self._save_data()
                 self.ticks_since_save = 0
 
+            # Atualiza gráficos e textos no lugar (sem destruir a tela nem resetar Semana/Mês/Ano)
             self.ticks_since_ui_refresh += 1
-            if self.ticks_since_ui_refresh >= 15:
+            if self.ticks_since_ui_refresh >= 10:
                 self.ticks_since_ui_refresh = 0
-                if self.current_view in ("recent", "detail"):
-                    self.show_view(self.current_view, self.selected_game_id)
+                if self.current_view == "recent" and hasattr(self, "recent_chart"):
+                    self.recent_chart.update_data(self._get_global_daily())
+                    if matched_id in self.recent_row_cyan_labels:
+                        start, end = self.recent_chart.get_period_dates()
+                        p_secs = sum(
+                            v for d_str, v in g.get("daily_seconds", {}).items()
+                            if start <= date.fromisoformat(d_str) <= end
+                        )
+                        self.recent_row_cyan_labels[matched_id].config(text=f"Jogado por {format_long_duration(p_secs)}")
+                elif self.current_view == "detail" and self.selected_game_id == matched_id and hasattr(self, "detail_chart"):
+                    self.detail_chart.update_data(g.get("daily_seconds", {}))
+                    self._update_detail_period_total(matched_id)
+                    self._update_detail_right_stats(matched_id)
         else:
             self.live_badge.config(text="● IDLE", fg=TEXT_MUTED)
             if self.ticks_since_save > 0:
